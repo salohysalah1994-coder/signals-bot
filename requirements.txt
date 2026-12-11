@@ -1,6 +1,6 @@
 streamlit
+streamlit
+plotly
 pandas
 numpy
-yfinance
-websocket-client
-streamlit-autorefresh
+
