@@ -3,8 +3,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="OTC M1 POC Signals", layout="wide")
-st.title("منصة اختبار إشارات OTC (فريم دقيقة) - استراتيجية POC")
+st.set_page_config(page_title="OTC M1 POC Bot Signals", layout="wide")
+st.title("منصة إشارات بوت OTC (فريم دقيقة) - استراتيجية POC")
 
 # --- القائمة الجانبية للإعدادات ---
 st.sidebar.header("1. اختيار الزوج والإعدادات")
@@ -80,13 +80,18 @@ else:
     low = np.minimum(open_p, close) - np.abs(np.random.normal(0, cfg["step"] * 0.6, n))
     volume = np.random.randint(40, 140, n)
 
+    base_times = pd.date_range("2026-12-12 00:00:00", periods=n, freq="1min" if timeframe == "M1" else "5min")
     df = pd.DataFrame({
+        "time": base_times.strftime("%H:%M"),
         "open": open_p,
         "high": high,
         "low": low,
         "close": close,
         "volume": volume,
     })
+
+if "time" not in df.columns:
+    df["time"] = [f"Candle #{i}" for i in range(len(df))]
 
 # --- حساب المؤشرات ---
 df["dc_upper"] = df["high"].rolling(donchian_len).max()
@@ -100,38 +105,40 @@ df["bb_lower"] = df["bb_mid"] - bb_std * bb_dev
 df["vol_ma"] = df["volume"].rolling(vol_len).mean()
 
 # --- حساب POC ---
-price_min, price_max = df["low"].min(), df["high"].max()
-edges = np.linspace(price_min, price_max, bins + 1)
-vol_per_bin = np.zeros(bins)
+def compute_poc(sub_df: pd.DataFrame, num_bins: int) -> float:
+    price_min, price_max = sub_df["low"].min(), sub_df["high"].max()
+    if pd.isna(price_min) or pd.isna(price_max) or price_max == price_min:
+        return float(sub_df["close"].iloc[-1])
+    edges = np.linspace(price_min, price_max, num_bins + 1)
+    vol_per_bin = np.zeros(num_bins)
+    for _, row in sub_df.iterrows():
+        mask = (edges[:-1] <= row["high"]) & (edges[1:] >= row["low"])
+        count = np.sum(mask)
+        if count > 0:
+            vol_per_bin[mask] += row["volume"] / count
+    poc_idx = int(np.argmax(vol_per_bin))
+    return float((edges[poc_idx] + edges[poc_idx + 1]) / 2)
 
-for _, row in df.iterrows():
-    mask = (edges[:-1] <= row["high"]) & (edges[1:] >= row["low"])
-    count = np.sum(mask)
-    if count > 0:
-        vol_per_bin[mask] += row["volume"] / count
+poc_price = compute_poc(df, bins)
 
-poc_idx = int(np.argmax(vol_per_bin))
-poc_price = (edges[poc_idx] + edges[poc_idx + 1]) / 2
+# --- فحص إشارة عند إغلاق شمعة معينة ---
+def evaluate_candle_at(data: pd.DataFrame, idx: int):
+    start_req = max(donchian_len, bb_len, vol_len) + 5
+    if idx < start_req:
+        return "HOLD", "بيانات غير كافية"
 
-# --- فحص إشارة آخر شمعة ---
-def evaluate_last_signal(data: pd.DataFrame):
-    if len(data) < max(donchian_len, bb_len, vol_len) + 5:
-        return "HOLD", "بيانات غير كافية بعد"
-
-    curr = data.iloc[-1]
-    prev = data.iloc[-2]
-    recent_bodies = (data["close"].iloc[-6:-1] - data["open"].iloc[-6:-1]).abs()
+    curr = data.iloc[idx]
+    prev = data.iloc[idx - 1]
+    recent_bodies = (data["close"].iloc[idx - 5 : idx] - data["open"].iloc[idx - 5 : idx]).abs()
     avg_body = recent_bodies.mean()
     curr_body = abs(curr["close"] - curr["open"])
 
-    # فلتر الشمعة الشاذة
     if avg_body > 0 and curr_body > avg_body * 2.5:
-        return "HOLD", "تم تجاهل الإشارة بسبب شمعة شاذة كبيرة (Spike)"
+        return "HOLD", "شمعة شاذة كبيرة (Spike)"
 
-    # فلتر الزخم
-    vol_ok = curr["volume"] > data["volume"].iloc[-4:-1].mean()
+    vol_ok = curr["volume"] > data["volume"].iloc[idx - 3 : idx].mean()
     if not vol_ok:
-        return "HOLD", "حجم التداول (Volume) أقل من المتوسط القريب"
+        return "HOLD", "Volume أقل من المتوسط القريب"
 
     is_bullish = curr["close"] > curr["open"]
     is_bearish = curr["close"] < curr["open"]
@@ -144,16 +151,30 @@ def evaluate_last_signal(data: pd.DataFrame):
 
     if is_bullish and (touch_lower or breakout_up):
         reason = "ارتداد من الحد السفلي نحو POC" if touch_lower else "كسر صعودي مؤكد مع Volume"
-        return "CALL (شراء)", reason
+        return "CALL", reason
 
     if is_bearish and (touch_upper or breakout_down):
         reason = "ارتداد من الحد العلوي نحو POC" if touch_upper else "كسر هبوطي مؤكد مع Volume"
-        return "PUT (بيع)", reason
+        return "PUT", reason
 
-    return "HOLD (انتظار)", "السعر داخل نطاق التوازن ولا توجد إشارة طرفية مؤكدة"
+    return "HOLD", "السعر داخل نطاق التوازن"
 
-signal, reason = evaluate_last_signal(df)
-last_close = df["close"].iloc[-1]
+# --- جمع سجل آخر الإشارات التي رصدها البوت ---
+signals_log = []
+for i in range(len(df)):
+    sig, rsn = evaluate_candle_at(df, i)
+    if sig in ("CALL", "PUT"):
+        signals_log.append({
+            "التوقيت / الشمعة": df.iloc[i]["time"],
+            "الزوج": pair_name,
+            "الإشارة": f"{sig} ({'شراء' if sig == 'CALL' else 'بيع'})",
+            "سعر الإغلاق": round(float(df.iloc[i]["close"]), decimals),
+            "مدة الصفقة (ث)": expiry_sec,
+            "السبب": rsn,
+        })
+
+last_signal, last_reason = evaluate_candle_at(df, len(df) - 1)
+last_close = float(df["close"].iloc[-1])
 
 # --- عرض البطاقات العلوية ---
 col1, col2, col3, col4 = st.columns(4)
@@ -162,35 +183,41 @@ col2.metric("السعر الحالي", f"{last_close:.{decimals}f}")
 col3.metric("مستوى POC التقريبي", f"{poc_price:.{decimals}f}")
 col4.metric("مدة الصفقة", f"{expiry_sec} ثانية")
 
-if "CALL" in signal:
-    st.success(f"الإشارة الحالية على {pair_name}: **{signal}** — السبب: {reason}")
-elif "PUT" in signal:
-    st.error(f"الإشارة الحالية على {pair_name}: **{signal}** — السبب: {reason}")
+if last_signal == "CALL":
+    st.success(f"إشارة دخول فورية على {pair_name}: **CALL (شراء)** — السبب: {last_reason} | التنفيذ عند إغلاق الشمعة لمدة {expiry_sec} ثانية.")
+elif last_signal == "PUT":
+    st.error(f"إشارة دخول فورية على {pair_name}: **PUT (بيع)** — السبب: {last_reason} | التنفيذ عند إغلاق الشمعة لمدة {expiry_sec} ثانية.")
 else:
-    st.info(f"الحالة الحالية على {pair_name}: **{signal}** — {reason}")
+    st.info(f"حالة البوت على {pair_name}: **HOLD (انتظار)** — {last_reason}.")
 
 # --- رسم الشارت ---
 fig = go.Figure()
 fig.add_trace(go.Candlestick(
-    x=df.index,
+    x=df["time"],
     open=df["open"],
     high=df["high"],
     low=df["low"],
     close=df["close"],
     name=pair_name,
 ))
-fig.add_trace(go.Scatter(x=df.index, y=df["dc_upper"], name="Donchian Upper", line=dict(dash="dot")))
-fig.add_trace(go.Scatter(x=df.index, y=df["dc_mid"], name="Donchian Mid (POC)", line=dict(dash="dash")))
-fig.add_trace(go.Scatter(x=df.index, y=df["dc_lower"], name="Donchian Lower", line=dict(dash="dot")))
-fig.add_trace(go.Scatter(x=df.index, y=df["bb_upper"], name="BB Upper", line=dict(width=1)))
-fig.add_trace(go.Scatter(x=df.index, y=df["bb_lower"], name="BB Lower", line=dict(width=1)))
+fig.add_trace(go.Scatter(x=df["time"], y=df["dc_upper"], name="Donchian Upper", line=dict(dash="dot")))
+fig.add_trace(go.Scatter(x=df["time"], y=df["dc_mid"], name="Donchian Mid (POC)", line=dict(dash="dash")))
+fig.add_trace(go.Scatter(x=df["time"], y=df["dc_lower"], name="Donchian Lower", line=dict(dash="dot")))
+fig.add_trace(go.Scatter(x=df["time"], y=df["bb_upper"], name="BB Upper", line=dict(width=1)))
+fig.add_trace(go.Scatter(x=df["time"], y=df["bb_lower"], name="BB Lower", line=dict(width=1)))
 fig.add_hline(y=poc_price, line_dash="solid", annotation_text="POC", annotation_position="top left")
 
 fig.update_layout(
     title=f"تحليل {pair_name} ({timeframe})",
     xaxis_rangeslider_visible=False,
-    height=550,
+    height=520,
 )
 
 st.plotly_chart(fig, use_container_width=True)
-    
+
+# --- سجل الإشارات ---
+st.subheader("سجل الإشارات التي رصدها البوت")
+if signals_log:
+    st.dataframe(pd.DataFrame(signals_log).tail(15).iloc[::-1], use_container_width=True)
+else:
+    st.write("لا توجد إشارات CALL أو PUT مسجلة في هذه الفترة بالمعايير الحالية.")
