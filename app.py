@@ -7,46 +7,6 @@ import streamlit as st
 st.set_page_config(page_title="OTC M1 POC Signals Bot", layout="wide")
 st.title("بوت إشارات OTC (فريم دقيقة) - استراتيجية POC")
 
-# --- القائمة الجانبية للإعدادات ---
-st.sidebar.header("1. اختيار الزوج والتوقيت")
-
-pairs_list = [
-    "EUR/USD OTC",
-    "CHF/NOK OTC",
-    "GBP/USD OTC",
-    "USD/JPY OTC",
-    "AUD/CAD OTC",
-    "EUR/JPY OTC",
-    "BTC/USD OTC",
-    "زوج مخصص (اكتبه بالأسفل)",
-]
-
-selected_pair = st.sidebar.selectbox("اختر الزوج", pairs_list, index=0)
-
-if selected_pair == "زوج مخصص (اكتبه بالأسفل)":
-    pair_name = st.sidebar.text_input("اكتب اسم الزوج", value="USD/CHF OTC")
-else:
-    pair_name = selected_pair
-
-timeframe = st.sidebar.selectbox("الإطار الزمني", ["M1", "M5"], index=0)
-expiry_sec = st.sidebar.selectbox("مدة الصفقة (ثانية)", [60, 120, 300], index=0)
-
-st.sidebar.header("2. إعدادات المؤشرات")
-donchian_len = st.sidebar.slider("طول Donchian Channel", 10, 50, 20)
-bb_len = st.sidebar.slider("طول Bollinger Bands", 10, 50, 20)
-bb_std = st.sidebar.slider("انحراف Bollinger Bands", 1.0, 3.0, 2.0, step=0.1)
-vol_len = st.sidebar.slider("فترة Volume", 5, 30, 10)
-bins = st.sidebar.slider("شرائح حساب POC", 10, 80, 30)
-
-st.sidebar.header("3. إدارة رأس المال للمحاكاة")
-initial_balance = st.sidebar.number_input("رأس المال التجريبي ($)", min_value=10.0, value=100.0, step=10.0)
-risk_pct = st.sidebar.slider("نسبة الصفقة من الرصيد (%)", 1.0, 5.0, 2.0, step=0.5)
-payout_pct = st.sidebar.slider("نسبة ربح الزوج (%)", 70, 95, 92)
-
-st.sidebar.header("4. تشغيل البوت ومراقبة الإشارات القادمة")
-auto_run = st.sidebar.toggle("تشغيل المراقبة التلقائية (كل 5 ثوانٍ)", value=False)
-uploaded_file = st.sidebar.file_uploader("ارفع ملف CSV للزوج (اختياري)", type=["csv"])
-
 # --- إعدادات الأزواج الافتراضية ---
 pair_configs = {
     "EUR/USD OTC": {"seed": 101, "start": 1.0800, "step": 0.00022, "decimals": 5},
@@ -58,11 +18,52 @@ pair_configs = {
     "BTC/USD OTC": {"seed": 707, "start": 88500.0, "step": 45.0, "decimals": 2},
 }
 
+# --- القائمة الجانبية للإعدادات ---
+st.sidebar.header("1. اختيار الزوج والتوقيت")
+
+pairs_list = list(pair_configs.keys()) + ["زوج مخصص (اكتبه بالأسفل)"]
+selected_pair = st.sidebar.selectbox("اختر الزوج", pairs_list, index=0)
+
+if selected_pair == "زوج مخصص (اكتبه بالأسفل)":
+    pair_name = st.sidebar.text_input("اكتب اسم الزوج", value="USD/CHF OTC")
+else:
+    pair_name = selected_pair
+
 cfg = pair_configs.get(
     pair_name,
     {"seed": abs(hash(pair_name)) % 10000, "start": 1.1000, "step": 0.00025, "decimals": 5},
 )
 decimals = cfg["decimals"]
+step_input = 10 ** (-decimals)
+
+timeframe = st.sidebar.selectbox("الإطار الزمني", ["M1", "M5"], index=0)
+expiry_sec = st.sidebar.selectbox("مدة الصفقة (ثانية)", [60, 120, 300], index=0)
+
+st.sidebar.header("2. تقريب السعر مع Pocket Option")
+use_custom_price = st.sidebar.checkbox("إدخال السعر الحالي يدوياً لتقريب الشارت", value=True)
+custom_start_price = st.sidebar.number_input(
+    "السعر الظاهر على شارت Pocket Option",
+    value=float(cfg["start"]),
+    step=float(step_input * 10),
+    format=f"%.{decimals}f",
+)
+active_start_price = float(custom_start_price) if use_custom_price else float(cfg["start"])
+
+st.sidebar.header("3. إعدادات المؤشرات")
+donchian_len = st.sidebar.slider("طول Donchian Channel", 10, 50, 20)
+bb_len = st.sidebar.slider("طول Bollinger Bands", 10, 50, 20)
+bb_std = st.sidebar.slider("انحراف Bollinger Bands", 1.0, 3.0, 2.0, step=0.1)
+vol_len = st.sidebar.slider("فترة Volume", 5, 30, 10)
+bins = st.sidebar.slider("شرائح حساب POC", 10, 80, 30)
+
+st.sidebar.header("4. إدارة رأس المال للمحاكاة")
+initial_balance = st.sidebar.number_input("رأس المال التجريبي ($)", min_value=10.0, value=100.0, step=10.0)
+risk_pct = st.sidebar.slider("نسبة الصفقة من الرصيد (%)", 1.0, 5.0, 2.0, step=0.5)
+payout_pct = st.sidebar.slider("نسبة ربح الزوج (%)", 70, 95, 92)
+
+st.sidebar.header("5. تشغيل البوت ومراقبة الإشارات القادمة")
+auto_run = st.sidebar.toggle("تشغيل المراقبة التلقائية (كل 5 ثوانٍ)", value=False)
+uploaded_file = st.sidebar.file_uploader("ارفع ملف CSV للزوج (اختياري)", type=["csv"])
 
 # --- إدارة حالة الجلسة ---
 if "step_count" not in st.session_state:
@@ -100,7 +101,11 @@ else:
     total_n = base_n + st.session_state["step_count"]
     np.random.seed(cfg["seed"])
     returns = np.random.normal(0, cfg["step"], total_n)
-    close = cfg["start"] + np.cumsum(returns)
+    raw_close = cfg["start"] + np.cumsum(returns)
+    # إزاحة السلسلة بحيث ينتهي السعر المرجعي قريباً من السعر المدخل
+    price_shift = active_start_price - raw_close[base_n - 1]
+    close = raw_close + price_shift
+
     open_p = np.roll(close, 1)
     open_p[0] = close[0]
     high = np.maximum(open_p, close) + np.abs(np.random.normal(0, cfg["step"] * 0.65, total_n))
@@ -239,7 +244,7 @@ last_close = float(df["close"].iloc[-1])
 # --- عرض المؤشرات الرئيسية ---
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("الزوج", pair_name, f"فريم {timeframe}")
-c2.metric("السعر الحالي", f"{last_close:.{decimals}f}")
+c2.metric("السعر المرجعي الحالي", f"{last_close:.{decimals}f}")
 c3.metric("مستوى POC", f"{poc_price:.{decimals}f}")
 c4.metric("الإشارات القادمة", len(upcoming_signals), f"ربح: {wins} | خسارة: {losses}")
 c5.metric("رصيد المحاكاة", f"${sim_balance:.2f}", f"{round(sim_balance - initial_balance, 2):+.2f}$")
@@ -289,4 +294,3 @@ if auto_run and not bot_paused:
     time.sleep(5)
     st.session_state["step_count"] += 1
     st.rerun()
-        
